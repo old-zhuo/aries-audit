@@ -90,6 +90,17 @@ pub fn validate_claim(facts: &Facts, claim: Claim) -> Result<Claim, ClaimRejecti
     }
 }
 
+/// Agent conclusions require positive coverage for a clean claim. Unlike
+/// `review`, an empty source set is not evidence that the tree is clean.
+pub(crate) fn validate_report_claim(report: &AuditReport, claim: Claim) -> Result<Claim, String> {
+    let resolved = validate_claim(&Facts::from_report(report), claim)
+        .map_err(|rejection| rejection.to_string())?;
+    if resolved == Claim::Clean && report.stats.files_checked == 0 {
+        return Err("no source file was checked; no evidence for a clean conclusion".into());
+    }
+    Ok(resolved)
+}
+
 /// Normalise a path *string* for comparison only.
 ///
 /// Forward slashes, no trailing slash, duplicate slashes collapsed and ASCII
@@ -190,7 +201,10 @@ mod tests {
             (Outcome::IssuesFound, Claim::IssuesFound),
             (Outcome::Incomplete, Claim::Incomplete),
         ] {
-            assert_eq!(validate_claim(&facts(outcome), Claim::Observed), Ok(expected));
+            assert_eq!(
+                validate_claim(&facts(outcome), Claim::Observed),
+                Ok(expected)
+            );
         }
     }
 

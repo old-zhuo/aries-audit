@@ -1,4 +1,4 @@
-//! Offline, deterministic scripted mock decision model.
+//! Offline decision models: script replay and an observation-driven mock.
 //!
 //! The script is a plain UTF-8 text file, one directive per line; `#` starts a
 //! comment and blank lines are ignored. It is parsed into [`ScriptedStep`]s
@@ -19,7 +19,45 @@
 
 use crate::decision::{Claim, Decision, DecisionProvider, ModelError, ModelInfo, ModelRequest};
 
-/// Built-in script used when the CLI is not given `--script`.
+/// Stateless local mock: its second decision depends on the actual observation,
+/// not on a script cursor. Missing feedback cannot yield a conclusion.
+#[derive(Debug, Default)]
+pub struct ObservingMockModel;
+
+impl DecisionProvider for ObservingMockModel {
+    fn info(&self) -> ModelInfo {
+        ModelInfo {
+            id: "observing-mock",
+            source: "built-in",
+            simulated: true,
+            script_entries: 0,
+        }
+    }
+
+    fn decide(&mut self, request: &ModelRequest<'_>) -> Result<Decision, ModelError> {
+        let Some(observation) = request.observation else {
+            return Ok(Decision::RequestQualityCheck {
+                target_override: None,
+            });
+        };
+        let claim = if observation.findings > 0 {
+            Claim::IssuesFound
+        } else if !observation.complete {
+            Claim::Incomplete
+        } else {
+            Claim::Clean
+        };
+        Ok(Decision::Conclude {
+            claim,
+            summary: format!(
+                "mock observed {} checked, {} skipped, {} errors",
+                observation.files_checked, observation.files_skipped, observation.errors
+            ),
+        })
+    }
+}
+
+/// Built-in script used when the scripted mock is not given `--script`.
 pub const DEFAULT_SCRIPT_TEXT: &str = "\
 # built-in scripted mock model: offline, deterministic, no language model
 # 1. look at the authorized target without touching it
@@ -127,7 +165,7 @@ fn materialize(decision: Decision, request: &ModelRequest<'_>) -> Decision {
 /// Parse script text into steps. Comments and blank lines are ignored.
 pub fn parse_script(text: &str) -> Vec<ScriptedStep> {
     let mut steps = Vec::new();
-    for raw in text.lines() {
+    for raw in text.strip_prefix('\u{feff}').unwrap_or(text).lines() {
         let line = raw.trim();
         if line.is_empty() || line.starts_with('#') {
             continue;
@@ -154,7 +192,9 @@ fn parse_line(line: &str) -> ScriptedStep {
                 })
             } else {
                 ScriptedStep::Decide(Decision::Malformed {
-                    detail: format!("`request-quality-check` accepts only `path=<dir>`, got: {rest}"),
+                    detail: format!(
+                        "`request-quality-check` accepts only `path=<dir>`, got: {rest}"
+                    ),
                 })
             }
         }
@@ -166,8 +206,9 @@ fn parse_line(line: &str) -> ScriptedStep {
                     summary: summary.to_string(),
                 }),
                 None if claim_token.is_empty() => ScriptedStep::Decide(Decision::Malformed {
-                    detail: "`conclude` requires a claim (observed, clean, issues-found, incomplete)"
-                        .to_string(),
+                    detail:
+                        "`conclude` requires a claim (observed, clean, issues-found, incomplete)"
+                            .to_string(),
                 }),
                 None => ScriptedStep::Decide(Decision::Malformed {
                     detail: format!("unknown claim: {claim_token}"),
@@ -248,8 +289,7 @@ mod tests {
 
     #[test]
     fn a_conclusion_without_an_observation_says_so() {
-        let mut model =
-            ScriptedMockModel::from_script_text("file", "conclude observed\n");
+        let mut model = ScriptedMockModel::from_script_text("file", "conclude observed\n");
         match model.decide(&request(None)).expect("step 1") {
             Decision::Conclude { summary, .. } => {
                 assert!(summary.contains("no deterministic check has been executed"));
@@ -262,7 +302,9 @@ mod tests {
     fn an_exhausted_script_is_a_model_error() {
         let mut model = ScriptedMockModel::from_script_text("file", "note only\n");
         assert!(model.decide(&request(None)).is_ok());
-        let error = model.decide(&request(None)).expect_err("script is empty now");
+        let error = model
+            .decide(&request(None))
+            .expect_err("script is empty now");
         assert_eq!(error, ModelError::ScriptExhausted);
         assert_eq!(error.kind(), "script-exhausted");
     }

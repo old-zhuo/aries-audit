@@ -197,8 +197,8 @@ pub struct ModelInfo {
 
 /// A replaceable source of decisions.
 ///
-/// Stage 2 ships exactly one implementation, [`crate::ScriptedMockModel`]; a
-/// real model adapter is a later stage and only has to implement this trait.
+/// The CLI selects a local mock. The session itself depends only on this
+/// interface, not the provider ID or the mechanism used to decide.
 pub trait DecisionProvider {
     /// How this provider should be described in the session report.
     fn info(&self) -> ModelInfo;
@@ -248,7 +248,16 @@ mod tests {
             summary: "  3 findings ".to_string(),
         };
         assert_eq!(conclude.kind_code(), "conclude");
-        assert_eq!(conclude.render(), "conclude issues-found:    3 findings ");
+        // One separator space plus the original two leading spaces, no trimming.
+        assert_eq!(
+            conclude.render(),
+            concat!("conclude issues-found: ", "  3 findings ")
+        );
+        let plain = Decision::Conclude {
+            claim: Claim::Observed,
+            summary: "done".to_string(),
+        };
+        assert_eq!(plain.render(), "conclude observed: done");
 
         let bare = Decision::Conclude {
             claim: Claim::Clean,

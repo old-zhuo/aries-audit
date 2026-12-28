@@ -15,16 +15,18 @@
 //! | [`Phase::ConclusionRejected`] | `conclusion-rejected` | conclusion contradicts the check |
 //!
 //! The only effect the runtime can produce is the built-in, read-only call into
-//! `aries_audit_core::run_audit`, and it is executed exactly once per session.
+//! `aries_audit_core::run_audit`, and it is executed at most once per session.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use aries_audit_core::{AuditReport, ScanOptions, Target, run_audit};
 
-use crate::decision::{Claim, Decision, DecisionProvider, ModelInfo, ModelRequest, Observation, one_line};
+use crate::decision::{
+    Claim, Decision, DecisionProvider, ModelInfo, ModelRequest, Observation, one_line,
+};
 use crate::phase::{Phase, Plan, plan_step};
-use crate::policy::{Facts, validate_claim};
+use crate::policy::validate_report_claim;
 
 /// Version of the session report schema.
 pub const SESSION_SCHEMA_VERSION: u32 = 1;
@@ -39,7 +41,7 @@ pub const DEFAULT_MAX_STEPS: u32 = 8;
 pub const MAX_ALLOWED_STEPS: u32 = 64;
 
 /// Explanatory note printed next to `"simulated": true`.
-pub const SIMULATION_NOTE: &str = "decisions come from a local script, not from a real language model; no network, no external tools, no writes";
+pub const SIMULATION_NOTE: &str = "decisions come from a local script or observation-driven mock, not from a real language model; no network, no external tools, no writes";
 
 /// A cooperative cancellation flag, shared between the caller, an observer and
 /// the loop. Checked before every decision and before the audit is executed.
@@ -155,6 +157,12 @@ impl SessionOutcome {
         self.phase.as_str()
     }
 
+    /// Session completeness requires both a supported conclusion and a full scan.
+    /// The nested core report separately preserves scan coverage on early stops.
+    pub fn complete(&self) -> bool {
+        self.phase == Phase::Concluded && self.audit.as_ref().is_some_and(|audit| audit.complete)
+    }
+
     /// Process exit code of the session.
     ///
     /// `concluded` reuses the stage 1 audit exit codes (0/1/3) so an agent run
@@ -174,6 +182,18 @@ impl SessionOutcome {
     }
 }
 
+fn audit_summary(report: &AuditReport) -> String {
+    format!(
+        "outcome={} complete={} findings={} checked={} skipped={} errors={}",
+        report.outcome.as_str(),
+        report.complete,
+        report.stats.findings,
+        report.stats.files_checked,
+        report.stats.files_skipped,
+        report.stats.errors,
+    )
+}
+
 /// Run one session to a terminal state.
 pub fn run_session(
     target: &Target,
@@ -181,6 +201,8 @@ pub fn run_session(
     provider: &mut dyn DecisionProvider,
     observer: &mut dyn StepObserver,
 ) -> SessionOutcome {
+    // Library callers do not pass through the CLI range checks.
+    let max_steps = config.max_steps.min(MAX_ALLOWED_STEPS);
     let model = provider.info();
     let mut events: Vec<Event> = Vec::new();
     let mut phase = Phase::Started;
@@ -196,7 +218,7 @@ pub fn run_session(
         "session-started",
         None,
         Some(phase),
-        format!("model={} max_steps={}", model.id, config.max_steps),
+        format!("model={} max_steps={}", model.id, max_steps),
     );
 
     while !phase.is_terminal() {
@@ -216,7 +238,7 @@ pub fn run_session(
         }
         // Budget is checked before the provider is asked, so the loop can never
         // consume more than `max_steps` decisions.
-        if steps >= config.max_steps {
+        if steps >= max_steps {
             let from = phase;
             phase = Phase::StepBudgetExhausted;
             push(
@@ -225,17 +247,14 @@ pub fn run_session(
                 "step-budget-exhausted",
                 Some(from),
                 Some(phase),
-                format!(
-                    "step budget of {} decision(s) is exhausted",
-                    config.max_steps
-                ),
+                format!("step budget of {} decision(s) is exhausted", max_steps),
             );
             break;
         }
 
         let request = ModelRequest {
             step: steps + 1,
-            max_steps: config.max_steps,
+            max_steps,
             phase,
             target_root: &target.display_root,
             notes: &notes,
@@ -252,7 +271,11 @@ pub fn run_session(
                     "model-error",
                     Some(from),
                     Some(phase),
-                    format!("provider error ({}): {}", error.kind(), one_line(&error.detail())),
+                    format!(
+                        "provider error ({}): {}",
+                        error.kind(),
+                        one_line(&error.detail())
+                    ),
                 );
                 break;
             }
@@ -267,41 +290,43 @@ pub fn run_session(
             decision.render(),
         );
 
-        match plan_step(phase, &decision, &target.display_root) {
+        let plan = plan_step(phase, &decision, &target.display_root);
+        // A provider can be cancelled while deciding, including on the last step.
+        if config.cancel.is_cancelled() {
+            let from = phase;
+            phase = Phase::Cancelled;
+            push(
+                &mut events,
+                steps,
+                "cancelled",
+                Some(from),
+                Some(phase),
+                "cancel token observed before executing the decision".to_string(),
+            );
+            observer.on_step(steps, phase);
+            break;
+        }
+        match plan {
             Plan::Stay { detail } => {
                 if let Decision::Note { text } = &decision {
                     notes.push(text.clone());
                 }
                 let from = phase;
-                push(&mut events, steps, "transition", Some(from), Some(from), detail);
+                push(
+                    &mut events,
+                    steps,
+                    "transition",
+                    Some(from),
+                    Some(from),
+                    detail,
+                );
                 observer.on_step(steps, phase);
             }
             Plan::Audit => {
-                // Last chance to stop before the only effect of the runtime.
-                if config.cancel.is_cancelled() {
-                    let from = phase;
-                    phase = Phase::Cancelled;
-                    push(
-                        &mut events,
-                        steps,
-                        "cancelled",
-                        Some(from),
-                        Some(phase),
-                        "cancel token observed before the deterministic check ran"
-                            .to_string(),
-                    );
-                    observer.on_step(steps, phase);
-                    break;
-                }
                 let report = run_audit(target, &config.scan);
                 let detail = format!(
-                    "deterministic quality check executed: outcome={} complete={} findings={} checked={} skipped={} errors={}",
-                    report.outcome.as_str(),
-                    report.complete,
-                    report.stats.findings,
-                    report.stats.files_checked,
-                    report.stats.files_skipped,
-                    report.stats.errors,
+                    "deterministic quality check executed: {}",
+                    audit_summary(&report),
                 );
                 observation = Some(Observation {
                     outcome: report.outcome.as_str(),
@@ -324,7 +349,7 @@ pub fn run_session(
                 );
                 observer.on_step(steps, phase);
             }
-            Plan::Conclude { claim, summary } => {
+            Plan::Conclude { claim, .. } => {
                 let from = phase;
                 let Some(report) = audit.as_ref() else {
                     // Defensive: `plan_step` only allows `conclude` in
@@ -343,12 +368,13 @@ pub fn run_session(
                     observer.on_step(steps, phase);
                     break;
                 };
-                let facts = Facts::from_report(report);
-                match validate_claim(&facts, claim) {
+                match validate_report_claim(report, claim) {
                     Ok(resolved) => {
                         conclusion = Some(Conclusion {
                             claim: resolved,
-                            summary,
+                            // Provider prose is untrusted and stays in the decision log.
+                            // Never promote it to an accepted statement about coverage.
+                            summary: audit_summary(report),
                         });
                         phase = Phase::Concluded;
                         push(
@@ -405,14 +431,14 @@ pub fn run_session(
             "end_reason={} steps={} max_steps={}",
             phase.as_str(),
             steps,
-            config.max_steps
+            max_steps
         ),
     );
 
     SessionOutcome {
         phase,
         steps,
-        max_steps: config.max_steps,
+        max_steps,
         model,
         target_root: target.display_root.clone(),
         events,
@@ -532,7 +558,10 @@ mod tests {
         assert_eq!(outcome.exit_code(), 1);
         let report = outcome.audit.as_ref().expect("audit ran");
         assert_eq!(report.stats.findings, 3);
-        assert_eq!(outcome.conclusion.as_ref().expect("conclusion").claim, Claim::IssuesFound);
+        assert_eq!(
+            outcome.conclusion.as_ref().expect("conclusion").claim,
+            Claim::IssuesFound
+        );
         let detail = &outcome.events[2].detail;
         assert!(detail.contains("outcome=issues-found"), "{detail}");
     }
@@ -551,7 +580,11 @@ mod tests {
         assert_eq!(last.kind, "session-finished");
         let rejection = &outcome.events[outcome.events.len() - 2];
         assert_eq!(rejection.kind, "rejection");
-        assert!(rejection.detail.contains("claimed `clean`"), "{}", rejection.detail);
+        assert!(
+            rejection.detail.contains("claimed `clean`"),
+            "{}",
+            rejection.detail
+        );
         assert!(
             rejection.detail.contains("reported `issues-found`"),
             "{}",
@@ -567,7 +600,11 @@ mod tests {
         assert!(outcome.audit.is_none());
         assert!(outcome.conclusion.is_none());
         assert_eq!(outcome.events[2].kind, "rejection");
-        assert!(outcome.events[2].detail.contains("requires an executed quality check"));
+        assert!(
+            outcome.events[2]
+                .detail
+                .contains("requires an executed quality check")
+        );
     }
 
     #[test]
@@ -593,8 +630,16 @@ mod tests {
         assert_eq!(outcome.exit_code(), 7);
         assert!(outcome.audit.is_none());
         let rejection = &outcome.events[2];
-        assert!(rejection.detail.contains("run-command"), "{}", rejection.detail);
-        assert!(rejection.detail.contains("not authorized"), "{}", rejection.detail);
+        assert!(
+            rejection.detail.contains("run-command"),
+            "{}",
+            rejection.detail
+        );
+        assert!(
+            rejection.detail.contains("not authorized"),
+            "{}",
+            rejection.detail
+        );
     }
 
     #[test]
@@ -607,7 +652,11 @@ mod tests {
         assert_eq!(outcome.phase, Phase::ActionRejected);
         assert_eq!(outcome.steps, 1);
         assert!(outcome.audit.is_none());
-        assert!(outcome.events[2].detail.contains("target redirect rejected"));
+        assert!(
+            outcome.events[2]
+                .detail
+                .contains("target redirect rejected")
+        );
     }
 
     #[test]
@@ -621,8 +670,10 @@ mod tests {
 
     #[test]
     fn the_step_budget_stops_the_loop() {
-        let mut config = SessionConfig::default();
-        config.max_steps = 2;
+        let config = SessionConfig {
+            max_steps: 2,
+            ..SessionConfig::default()
+        };
         let outcome = run_on(
             "clean",
             "note one\nnote two\nnote three\nnote four\n",
@@ -639,7 +690,7 @@ mod tests {
 
     #[test]
     fn a_cancelled_session_stops_without_running_the_audit() {
-        let mut config = SessionConfig::default();
+        let config = SessionConfig::default();
         config.cancel.cancel();
         let outcome = run_on("clean", "request-quality-check\n", config);
         assert_eq!(outcome.phase, Phase::Cancelled);
@@ -765,7 +816,110 @@ mod tests {
         assert_eq!(observer.seen, vec![1]);
         assert_eq!(outcome.phase, Phase::Cancelled);
         assert_eq!(outcome.steps, 1);
-        assert!(outcome.audit.is_none(), "cancellation must prevent the audit");
+        assert!(
+            outcome.audit.is_none(),
+            "cancellation must prevent the audit"
+        );
+    }
+
+    #[test]
+    fn providers_are_interchangeable_and_observe_real_coverage() {
+        use crate::mock_model::ObservingMockModel;
+
+        // issues/src/lib.rs fits in 110 bytes, the Java and TS files do not.
+        for (name, limit, claim, complete, exit) in [
+            ("clean", 1024, Claim::Clean, true, 0),
+            ("issues", 1024, Claim::IssuesFound, true, 1),
+            ("clean", 8, Claim::Incomplete, false, 3),
+            ("issues", 110, Claim::IssuesFound, false, 1),
+        ] {
+            let target = target(name);
+            let config = SessionConfig {
+                scan: ScanOptions {
+                    max_file_size: limit,
+                },
+                ..SessionConfig::default()
+            };
+            let expected = run_audit(&target, &config.scan);
+            let mut scripted = ScriptedMockModel::default_model();
+            let providers: [(&mut dyn DecisionProvider, &str, u32); 2] = [
+                (&mut scripted, "scripted-mock", 3),
+                (&mut ObservingMockModel, "observing-mock", 2),
+            ];
+            for (provider, id, steps) in providers {
+                let session = run_session(&target, &config, provider, &mut NoObserver);
+                assert_eq!(session.model.id, id);
+                assert!(session.model.simulated);
+                assert_eq!(session.steps, steps);
+                assert_eq!(session.exit_code(), exit);
+                assert_eq!(session.complete(), complete);
+                assert_eq!(session.audit.as_ref(), Some(&expected));
+                let conclusion = session.conclusion.unwrap();
+                assert_eq!(conclusion.claim, claim);
+                assert!(conclusion.summary.contains(&format!("complete={complete}")));
+                if id == "observing-mock" {
+                    assert_eq!(session.events[3].from, Some("check-completed"));
+                    assert!(
+                        session.events[3]
+                            .detail
+                            .starts_with(&format!("conclude {}:", claim.as_str()))
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn library_budget_is_bounded_even_without_cli_validation() {
+        let config = SessionConfig {
+            max_steps: u32::MAX,
+            ..SessionConfig::default()
+        };
+        let mut provider = ScriptedMockModel::from_script_text("file", &"note again\n".repeat(65));
+        let outcome = run_session(&target("clean"), &config, &mut provider, &mut NoObserver);
+        assert_eq!(outcome.phase, Phase::StepBudgetExhausted);
+        assert_eq!(
+            (outcome.max_steps, outcome.steps, provider.consumed()),
+            (64, 64, 64)
+        );
+        assert!(!outcome.complete());
+        assert!(outcome.audit.is_none());
+    }
+
+    #[test]
+    fn cancellation_during_the_final_decision_preserves_only_the_evidence() {
+        struct CancelOnFeedback(CancelToken);
+        impl DecisionProvider for CancelOnFeedback {
+            fn info(&self) -> ModelInfo {
+                ModelInfo {
+                    id: "feedback-mock",
+                    source: "custom",
+                    simulated: true,
+                    script_entries: 0,
+                }
+            }
+            fn decide(&mut self, request: &ModelRequest<'_>) -> Result<Decision, ModelError> {
+                if let Some(observation) = request.observation {
+                    assert_eq!(request.phase, Phase::CheckCompleted);
+                    assert_eq!((observation.findings, observation.files_checked), (3, 3));
+                    self.0.cancel();
+                    return Ok(Decision::Conclude {
+                        claim: Claim::Observed,
+                        summary: String::new(),
+                    });
+                }
+                Ok(Decision::RequestQualityCheck {
+                    target_override: None,
+                })
+            }
+        }
+        let config = SessionConfig::default();
+        let mut provider = CancelOnFeedback(config.cancel.clone());
+        let outcome = run_session(&target("issues"), &config, &mut provider, &mut NoObserver);
+        assert_eq!((outcome.phase, outcome.steps), (Phase::Cancelled, 2));
+        assert!(!outcome.complete());
+        assert!(outcome.audit.unwrap().complete);
+        assert!(outcome.conclusion.is_none());
     }
 
     #[test]

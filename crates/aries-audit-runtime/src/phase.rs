@@ -248,7 +248,10 @@ mod tests {
             match plan_step(Phase::Started, &conclude(claim), ROOT) {
                 Plan::Reject { terminal, detail } => {
                     assert_eq!(terminal, Phase::IllegalTransition);
-                    assert!(detail.contains("requires an executed quality check"), "{detail}");
+                    assert!(
+                        detail.contains("requires an executed quality check"),
+                        "{detail}"
+                    );
                 }
                 other => panic!("conclude before check must be rejected, got {other:?}"),
             }

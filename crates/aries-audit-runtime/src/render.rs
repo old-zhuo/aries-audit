@@ -80,6 +80,8 @@ pub fn render_session_json(outcome: &SessionOutcome) -> String {
         json_string(outcome.end_reason())
     );
 
+    let _ = writeln!(out, "  \"complete\": {},", outcome.complete());
+    let _ = writeln!(out, "  \"exit_code\": {},", outcome.exit_code());
     match &outcome.conclusion {
         Some(conclusion) => {
             out.push_str("  \"conclusion\": {\n");
@@ -88,11 +90,7 @@ pub fn render_session_json(outcome: &SessionOutcome) -> String {
                 "    \"claim\": {},",
                 json_string(conclusion.claim.as_str())
             );
-            let _ = writeln!(
-                out,
-                "    \"summary\": {}",
-                json_string(&conclusion.summary)
-            );
+            let _ = writeln!(out, "    \"summary\": {}", json_string(&conclusion.summary));
             out.push_str("  },\n");
         }
         None => out.push_str("  \"conclusion\": null,\n"),
@@ -175,10 +173,12 @@ pub fn render_session_text(outcome: &SessionOutcome) -> String {
 
     let _ = writeln!(
         out,
-        "\nsummary: steps={} max_steps={} end_reason={}",
+        "\nsummary: steps={} max_steps={} end_reason={} complete={} exit_code={}",
         outcome.steps,
         outcome.max_steps,
-        outcome.end_reason()
+        outcome.end_reason(),
+        outcome.complete(),
+        outcome.exit_code()
     );
     match &outcome.conclusion {
         Some(conclusion) => {
@@ -313,6 +313,8 @@ mod tests {
             "\n  \"steps\"",
             "\n  \"max_steps\"",
             "\n  \"end_reason\"",
+            "\n  \"complete\"",
+            "\n  \"exit_code\"",
             "\n  \"conclusion\"",
             "\n  \"events\"",
             "\n  \"audit\"",
@@ -357,7 +359,10 @@ mod tests {
             conclusion.summary = "quote \" backslash \\ tab \t".to_string();
         }
         let json = render_session_json(&outcome);
-        assert!(json.contains(r#""summary": "quote \" backslash \\ tab \t""#), "{json}");
+        assert!(
+            json.contains(r#""summary": "quote \" backslash \\ tab \t""#),
+            "{json}"
+        );
     }
 
     #[test]

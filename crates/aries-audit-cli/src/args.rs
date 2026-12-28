@@ -29,12 +29,20 @@ pub struct ReviewArgs {
     pub max_file_size: u64,
 }
 
+/// Only these offline implementations can be selected by the CLI.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Provider {
+    Scripted,
+    Observing,
+}
+
 /// Arguments of `aries-audit agent demo`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AgentArgs {
     pub target: PathBuf,
     pub format: Format,
-    /// Mock model script file; `None` uses the built-in script.
+    pub provider: Provider,
+    /// Optional script for the scripted provider only.
     pub script: Option<PathBuf>,
     /// Step budget of the loop.
     pub max_steps: u32,
@@ -71,15 +79,16 @@ USAGE:
     aries-audit --help
     aries-audit --version
     aries-audit review <path> [--format <text|json>] [--max-file-size <bytes>]
-    aries-audit agent demo <path> [--format <text|json>] [--script <file>]
+    aries-audit agent demo <path> [--format <text|json>] [--provider <id>]
+                               [--script <file>]
                                [--max-steps <n>] [--cancel-after <n>]
                                [--max-file-size <bytes>]
 
 COMMANDS:
     review <path>          Audit a local directory in place (never writes to it).
     agent demo <path>      Run the controlled agent loop with the SIMULATED
-                           (scripted, offline) decision model, execute the real
-                           read-only quality check once, consume the report and
+                           offline mock provider, execute the real read-only
+                           quality check at most once, consume the report and
                            stop. No real language model is contacted in stage 2.
 
 OPTIONS:
@@ -90,7 +99,8 @@ OPTIONS:
                            Default: {DEFAULT_MAX_FILE_SIZE}.
 
 AGENT OPTIONS:
-    --script <file>        Scripted mock model decisions, one per line.
+    --provider <id>        scripted-mock (default) or observing-mock (2 steps).
+    --script <file>        scripted-mock only: UTF-8, up to 65536 bytes.
                            Default: the built-in 3 decision script
                            (note, request-quality-check, conclude observed).
     --max-steps <n>        Step budget of the agent loop, 1..={MAX_ALLOWED_STEPS}.
@@ -113,10 +123,10 @@ EXIT CODES:
     3   incomplete: no findings, but some in-scope file could not be checked
 
 AGENT EXIT CODES:
-    0   concluded and the deterministic audit found nothing (clean)
+    0   concluded clean with at least one checked file
     1   concluded and the deterministic audit reported findings
     2   usage error or invalid target path (no report written)
-    3   concluded and the deterministic audit could not check every file
+    3   concluded incomplete without findings
     4   agent loop stopped by the step budget
     5   decision model failed (scripted simulated failure / script exhausted)
     6   agent loop cancelled
@@ -127,7 +137,7 @@ EXAMPLES:
     aries-audit review .\\fixtures\\issues --format json
     aries-audit agent demo .\\fixtures\\issues --format json
     aries-audit agent demo .\\fixtures\\clean --format json --max-steps 8
-    aries-audit agent demo .\\fixtures\\issues --format json --script .\\fixtures\\scripts\\issues.txt
+    aries-audit agent demo .\\fixtures\\issues --provider observing-mock
     aries-audit review C:\\work\\repo --format text
     aries-audit review C:\\work\\repo --format json --max-file-size 262144
 "
@@ -252,6 +262,7 @@ fn parse_agent(args: &[String]) -> Result<AgentArgs, UsageError> {
     let mut target: Option<PathBuf> = None;
     let mut format = Format::Text;
     let mut script: Option<PathBuf> = None;
+    let mut provider = None;
     let mut max_steps = DEFAULT_MAX_STEPS;
     let mut cancel_after: Option<u32> = None;
     let mut max_file_size = DEFAULT_MAX_FILE_SIZE;
@@ -283,6 +294,25 @@ fn parse_agent(args: &[String]) -> Result<AgentArgs, UsageError> {
         }
         if let Some(value) = arg.strip_prefix("--max-file-size=") {
             max_file_size = parse_max_file_size(value)?;
+            continue;
+        }
+        if arg == "--provider" || arg.starts_with("--provider=") {
+            if provider.is_some() {
+                return Err(UsageError::new("--provider may only be specified once"));
+            }
+            let value = match arg.strip_prefix("--provider=") {
+                Some(value) => value.to_string(),
+                None => next_value(args, &mut index, "--provider")?,
+            };
+            provider = Some(match value.as_str() {
+                "scripted-mock" => Provider::Scripted,
+                "observing-mock" => Provider::Observing,
+                _ => {
+                    return Err(UsageError::new(format!(
+                        "unknown provider: {value} (expected scripted-mock or observing-mock)"
+                    )));
+                }
+            });
             continue;
         }
         if let Some(value) = arg.strip_prefix("--script=") {
@@ -345,7 +375,14 @@ fn parse_agent(args: &[String]) -> Result<AgentArgs, UsageError> {
     let Some(target) = target else {
         return Err(UsageError::new("`agent demo` requires a target directory"));
     };
+    let provider = provider.unwrap_or(Provider::Scripted);
+    if provider == Provider::Observing && script.is_some() {
+        return Err(UsageError::new(
+            "--script requires --provider scripted-mock",
+        ));
+    }
     Ok(AgentArgs {
+        provider,
         target,
         format,
         script,
@@ -533,6 +570,7 @@ mod tests {
         };
         assert_eq!(args.target, PathBuf::from("some/dir"));
         assert_eq!(args.format, Format::Text);
+        assert_eq!(args.provider, Provider::Scripted);
         assert_eq!(args.script, None);
         assert_eq!(args.max_steps, DEFAULT_MAX_STEPS);
         assert_eq!(args.cancel_after, None);
@@ -575,7 +613,10 @@ mod tests {
     #[test]
     fn invalid_agent_command_lines_are_rejected() {
         assert!(parse(&["agent"]).is_err(), "subcommand required");
-        assert!(parse(&["agent", "run", "dir"]).is_err(), "unknown subcommand");
+        assert!(
+            parse(&["agent", "run", "dir"]).is_err(),
+            "unknown subcommand"
+        );
         assert!(parse(&["agent", "demo"]).is_err(), "target required");
         assert!(parse(&["agent", "demo", "a", "b"]).is_err(), "extra target");
         assert!(parse(&["agent", "demo", "dir", "--max-steps", "0"]).is_err());

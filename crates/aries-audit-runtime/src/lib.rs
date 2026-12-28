@@ -10,7 +10,8 @@
 //! What this crate does:
 //!
 //! * exposes a replaceable [`DecisionProvider`] interface (plain data in, plain
-//!   data out) plus an offline, deterministic [`ScriptedMockModel`];
+//!   data out) with two offline mocks:
+//!   [`ScriptedMockModel`] and [`ObservingMockModel`];
 //! * drives a loop with explicit [`Phase`] states and one pure transition
 //!   function [`plan_step`] that also performs the authorization checks;
 //! * stops on success ([`Phase::Concluded`]), cancel, step budget, provider
@@ -32,7 +33,9 @@ pub mod session;
 pub use decision::{
     Claim, Decision, DecisionProvider, ModelError, ModelInfo, ModelRequest, Observation,
 };
-pub use mock_model::{DEFAULT_SCRIPT_TEXT, ScriptedMockModel, ScriptedStep, parse_script};
+pub use mock_model::{
+    DEFAULT_SCRIPT_TEXT, ObservingMockModel, ScriptedMockModel, ScriptedStep, parse_script,
+};
 pub use phase::{Phase, Plan, plan_step};
 pub use policy::{
     ALLOWED_EXTERNAL_TOOLS, ClaimRejection, Facts, target_override_is_authorized, tool_is_allowed,

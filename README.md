@@ -3,24 +3,24 @@
 Deterministic, offline, read-only code quality audit for local source trees.
 Rust core library + CLI, no third party dependencies.
 
-> **Scope:** This README covers the stage 1 `review` workflow under the
-> current Aries Audit name. The working tree also contains unfinished stage 2
-> code. Stage 2 is paused; this is not the stage 1 snapshot or a new release.
-> See [the stage 1 record](docs/stages/01.md) for the original verification
-> results under the previous name.
+> **Scope:** [Stage 1](docs/stages/01.md) records the original `review`
+> verification under the previous name. [Stage 2](docs/stages/02.md) adds
+> `agent demo` with two local **mock** providers and real read-only checks.
+> No model service, API key or external tools are involved. This is not a release.
 
 ## Contents
 
 - [Requirements](#requirements)
 - [Build, format, lint, test](#build-format-lint-test)
 - [Commands](#commands)
+- [Offline agent demo](#offline-agent-demo)
 - [Exit codes](#exit-codes)
 - [Report format](#report-format)
 - [Rules](#rules)
 - [Scope and limits](#scope-and-limits)
 - [Reproducible acceptance run](#reproducible-acceptance-run)
 - [Project layout](#project-layout)
-- [Not implemented in stage 1](#not-implemented-in-stage-1)
+- [Out of scope](#out-of-scope)
 
 ## Requirements
 
@@ -51,7 +51,7 @@ for that session only.
 cargo fmt --all --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
-cargo build --workspace --release
+cargo build --workspace --release --locked
 ```
 
 The release binary is `target\release\aries-audit.exe`.
@@ -62,6 +62,8 @@ The release binary is `target\release\aries-audit.exe`.
 aries-audit --help
 aries-audit --version
 aries-audit review <path> [--format <text|json>] [--max-file-size <bytes>]
+aries-audit agent demo <path> [--provider <id>] [--script <file>] [--max-steps <n>]
+                       [--cancel-after <n>] [--format <text|json>] [--max-file-size <bytes>]
 ```
 
 | Command / option | Meaning |
@@ -85,7 +87,50 @@ Examples:
 .\target\release\aries-audit.exe review C:\work\repo --format json --max-file-size 262144
 ```
 
+## Offline agent demo
+
+```powershell
+$exe = '.\target\release\aries-audit.exe'
+& $exe agent demo .\fixtures\clean --format json                          # 0
+& $exe agent demo .\fixtures\issues --provider observing-mock --format json # 1
+& $exe agent demo .\fixtures\issues --max-file-size 110 --format json      # 1, incomplete coverage
+& $exe agent demo .\fixtures\clean --max-file-size 8                       # 3
+& $exe agent demo .\fixtures\clean --max-steps 1                           # 4
+& $exe agent demo .\fixtures\clean --cancel-after 1                        # 6
+```
+
+- `--provider scripted-mock` (default): note → request check → conclude observed.
+  `--provider observing-mock`: request check → choose an explicit claim from
+  the returned counts and coverage. Both implement `DecisionProvider`. Unknown
+  or duplicate providers and `--script` with `observing-mock` fail with code 2;
+  there is no fallback.
+- `--script <file>` supplies **data**, not executable code. Use a local UTF-8 file
+  (optional BOM, at most 65,536 bytes). One directive per line; blank lines and
+  lines starting with `#` after trimming are ignored. Supported directives:
+  `note <text>`, `request-quality-check`, `conclude observed` (or `auto`,
+  `clean`, `issues-found`, `incomplete`, optionally followed by text),
+  `error [detail]`. An optional `path=<root>` on the check is compared as text
+  only. Only the original CLI target can be audited. Other actions are rejected.
+- `--max-steps` defaults to 8 (1–64); `--cancel-after` (1–64) requests a stop
+  after that many decisions if the session is still running. Cancellation wins
+  over budget at a step boundary; neither interrupts an active core scan.
+- Session JSON is separate from the unchanged `review` schema. `simulation`
+  records `simulated`, `model`, `model_source`, `script_entries` and a note.
+  `events` are ordered by `seq` and include step, kind, from/to and detail.
+  `steps` counts returned decisions, including rejected ones, not provider errors.
+  `max_steps`, `end_reason`, `exit_code` and `complete` describe the session.
+  `audit` is the actual `review` report (null before execution), retained even
+  on a later stop. `conclusion` is null unless the claim is validated. The
+  accepted summary is derived from core facts; provider text in events is
+  untrusted and may be wrong. Do not put secrets in scripts.
+- `complete` requires a validated conclusion **and** `audit.complete=true`.
+  Findings plus unchecked sources still give exit 1, `complete=false`, with
+  details in `audit.skipped` / `audit.errors`. An empty source set cannot
+  support an agent `clean` claim (exit 7); the embedded review is unchanged.
+
 ## Exit codes
+
+`review` and normally concluded agent runs use the following codes:
 
 | Code | Meaning |
 | --- | --- |
@@ -99,10 +144,23 @@ Precedence: `2` (fatal) > `1` (findings) > `3` (incomplete) > `0` (clean).
 A tree is **never** reported as `clean` while an in-scope source file went
 unchecked: skipped files with reason `too-large`, `invalid-utf8` or `unreadable`,
 and any structural `errors` entry, flip `complete` to `false` and the outcome to
-`incomplete` (exit 3). Skips that are pure policy (`link`, `not-regular-file`) are
+`incomplete` (exit 3) unless there are findings (exit 1). Skips that are pure policy (`link`, `not-regular-file`) are
 listed in `skipped` but do not make the scan incomplete.
 
+For `agent demo`, invalid provider/script input also returns 2 with no report.
+A session that stops without concluding returns its own status even if it
+already has audit evidence:
+
+| Code | `end_reason` |
+| --- | --- |
+| `4` | `step-budget-exhausted` |
+| `5` | `model-error` (script exhausted or simulated provider error) |
+| `6` | `cancelled` |
+| `7` | `action-rejected`, `illegal-transition` or `conclusion-rejected` |
+
 ## Report format
+
+The following schema is for `review` and the nested agent `audit` object.
 
 `--format json` prints a stable, pretty printed document with a fixed key order
 (2-space indent, `\n` line endings, UTF-8, no timestamps, no durations, no host
@@ -224,7 +282,7 @@ interprets the audited code.
   `#[cfg(test)]` unit tests that build their own temp files.)
 - **Offline / no execution**: no network (`std::net` is never imported), no
   subprocess (`std::process::Command` is never used; only `ExitCode` is
-  imported), no model, no API key, no environment variable is read, and the
+  imported), no real model, no API key, no environment variable is read, and the
   binary has no third party dependencies.
 - **Not a proof of correctness**: a `clean` result only means the two rules
   above found nothing in the files that were actually checked.
@@ -246,8 +304,9 @@ Run everything from the repository root:
 cargo fmt --all --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
-cargo build --workspace --release
+cargo build --workspace --release --locked
 powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\verify.ps1
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\verify-stage02.ps1
 ```
 
 `scripts/verify.ps1` runs 22 black-box cases against
@@ -258,6 +317,11 @@ invalid paths and options, byte-stable JSON, incomplete scan (exit 3),
 read-only file whose content and directory listing are compared before and
 after the run. It creates its fixtures only inside `%TEMP%` and prints
 `cases=N failures=M`; exit code 0 means every case passed.
+
+`scripts/verify-stage02.ps1` parses session JSON, checks the event sequence,
+compares embedded audit evidence with real `review` output, and checks both
+mock providers and failure exits. It uses repository fixtures plus a temporary
+subdirectory under `target/` which is removed afterwards.
 
 ## Project layout
 
@@ -280,21 +344,23 @@ D:\ai-project\rust
 │  │  ├─ src/report.rs             render_json, render_text
 │  │  ├─ src/audit.rs              run_audit orchestration, size/UTF-8 limits
 │  │  └─ tests/audit_fixtures.rs   library integration tests
-│  ├─ aries-audit-runtime/         library: unfinished stage 2 runtime (paused)
+│  ├─ aries-audit-runtime/         library: decision protocol, mocks, policy, state, session, rendering
 │  └─ aries-audit-cli/            binary `aries-audit`
 │     ├─ src/main.rs               entry point, exit code mapping
 │     ├─ src/args.rs               argument parsing, help text
+│     ├─ src/agent.rs              mock selection, script input and agent session
 │     └─ tests/cli.rs              end-to-end tests, golden JSON
 ├─ fixtures/                       clean / issues / ignored-dirs samples
 ├─ scripts/
 │  ├─ dev-env.ps1                  session-only toolchain activation
-│  └─ verify.ps1                   reproducible black-box acceptance run
-└─ docs/stages/01.md               stage 1 record
+│  ├─ verify.ps1                   review acceptance run
+│  └─ verify-stage02.ps1           agent acceptance run
+└─ docs/stages/{01,02}.md          stage records
 ```
 
-## Not implemented in stage 1
+## Out of scope
 
-- No AI/LLM audit, no model adapter, no agent runtime, no prompt or policy layer.
+- No real LLM audit, vendor adapter, routing service or generic external tools.
 - No TypeScript/Node client, no JSON schema file, no plugin API for rules.
 - No auto-fix, no `--fix`, no baseline/suppression file, no SARIF output.
 - Only two low-severity whitespace rules; no language-aware analysis.

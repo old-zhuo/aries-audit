@@ -483,3 +483,209 @@ fn max_file_size_option_skips_large_files() {
     assert!(stdout.contains("\"files_checked\": 1"));
     assert!(stdout.contains("\"files_skipped\": 1"));
 }
+
+// Stage 2: exercise the real executable, reusing the same isolated trees and
+// snapshot checks as the review tests above.
+fn demo(target: &Path, options: &[&str], expected: i32) -> String {
+    let output = Command::new(BIN)
+        .args(["agent", "demo"])
+        .arg(target)
+        .args(["--format", "json"])
+        .args(options)
+        .output()
+        .expect("execute demo");
+    assert_eq!(code_of(&output), expected, "{output:?}");
+    if expected == 2 {
+        assert!(output.stdout.is_empty());
+        return stderr_of(&output);
+    }
+    assert!(output.stderr.is_empty(), "{output:?}");
+    let json = String::from_utf8(output.stdout).expect("valid UTF-8");
+    assert!(json.contains("\"simulated\": true,"));
+    assert!(json.contains(&format!("\n  \"exit_code\": {expected},")));
+    json
+}
+
+#[test]
+fn agent_providers_embed_identical_review_bytes_and_are_deterministic() {
+    let path = fixture("issues");
+    let before = snapshot(&path);
+    let review = run(&["review", path.to_str().unwrap(), "--format=json"]);
+    assert_eq!(code_of(&review), 1);
+    let embedded = stdout_of(&review).trim_end().replace('\n', "\n  ");
+    for (provider, steps) in [("scripted-mock", 3), ("observing-mock", 2)] {
+        let options = ["--provider", provider];
+        let json = demo(&path, &options, 1);
+        assert_eq!(json, demo(&path, &options, 1));
+        assert!(json.contains(&format!("\"model\": \"{provider}\"")));
+        assert!(json.contains(&format!("\"steps\": {steps},")));
+        assert!(json.ends_with(&format!("  \"audit\": {embedded}\n}}\n")));
+    }
+    assert_eq!(before, snapshot(&path));
+}
+
+#[test]
+fn agent_does_not_fall_back_or_accept_bad_inputs() {
+    let path = fixture("clean");
+    for (options, message) in [
+        (vec!["--provider=no-such"], "unknown provider"),
+        (vec!["--provider", ""], "unknown provider"),
+        (vec!["--provider"], "requires a value"),
+        (
+            vec!["--provider=scripted-mock", "--provider=observing-mock"],
+            "only be specified once",
+        ),
+        (
+            vec!["--script=missing", "--provider=observing-mock"],
+            "--script requires",
+        ),
+    ] {
+        assert!(demo(&path, &options, 2).contains(message));
+    }
+    assert!(demo(&path.join("absent"), &[], 2).contains("path-not-found"));
+    assert!(demo(&path.join("src/main.rs"), &[], 2).contains("not-a-directory"));
+    let review = run(&["review", path.to_str().unwrap(), "--provider=scripted-mock"]);
+    assert_eq!(code_of(&review), 2);
+    assert!(review.stdout.is_empty());
+}
+
+#[test]
+fn agent_does_not_accept_clean_for_an_empty_source_set() {
+    let tree = TempTree::new("empty");
+    tree.write("notes.txt", "not source");
+    for provider in ["scripted-mock", "observing-mock"] {
+        let json = demo(tree.path(), &["--provider", provider], 7);
+        assert!(json.contains("\"end_reason\": \"conclusion-rejected\""));
+        assert!(json.contains("\"conclusion\": null"));
+        assert!(json.contains("no source file was checked"));
+        assert!(json.contains("\"files_checked\": 0"));
+    }
+}
+
+#[test]
+fn agent_keeps_structural_errors_in_the_observation_and_report() {
+    let tree = TempTree::new("depth");
+    tree.write("ok.rs", "fn main() {}\n");
+    tree.write(&format!("{}hidden.ts", "d/".repeat(65)), "x  \n");
+    let json = demo(tree.path(), &["--provider=observing-mock"], 3);
+    assert!(json.contains("\"kind\": \"depth-limit\""));
+    assert!(json.contains("mock observed 1 checked, 0 skipped, 1 errors"));
+    assert!(json.contains("\"claim\": \"incomplete\""));
+    assert!(!json.contains("hidden.ts"));
+}
+
+#[cfg(windows)]
+#[test]
+fn agent_marks_a_locked_source_unreadable_without_changing_permissions() {
+    use std::os::windows::fs::OpenOptionsExt;
+
+    let tree = TempTree::new("locked");
+    let path = tree.write("locked.rs", "fn main() {}\n");
+    let lock = fs::OpenOptions::new()
+        .read(true)
+        .share_mode(0)
+        .open(path)
+        .unwrap();
+    let json = demo(tree.path(), &[], 3);
+    assert!(json.contains("\"reason\": \"unreadable\""));
+    assert!(json.contains("\"claim\": \"incomplete\""));
+    drop(lock);
+    assert!(demo(tree.path(), &[], 0).contains("\"claim\": \"clean\""));
+}
+
+#[test]
+fn agent_script_input_is_bounded_and_utf8_only() {
+    let tree = TempTree::new("script");
+    let script = tree.write(
+        "script.txt",
+        "\u{feff}request-quality-check\r\nconclude observed\r\n",
+    );
+    let opts = ["--script", script.to_str().unwrap()];
+    let path = fixture("clean");
+    assert!(demo(&path, &opts, 0).contains("\"model_source\": \"file\""));
+    fs::write(&script, [0xff]).unwrap();
+    assert!(demo(&path, &opts, 2).contains("not valid UTF-8"));
+    fs::write(&script, vec![b' '; 65_537]).unwrap();
+    assert!(demo(&path, &opts, 2).contains("too large"));
+    fs::remove_file(&script).unwrap();
+    assert!(demo(&path, &opts, 2).contains("cannot read script"));
+    assert!(demo(&path, &["--script", tree.path().to_str().unwrap()], 2).contains("not a file"));
+}
+
+#[test]
+fn agent_claims_do_not_mask_unchecked_files_or_promote_script_prose() {
+    let tree = TempTree::new("coverage");
+    fs::write(tree.path().join("bad.rs"), [0xff]).unwrap();
+    let script = tree.write("script.txt", "request-quality-check\nconclude clean\n");
+    let opts = ["--script", script.to_str().unwrap()];
+    assert!(demo(tree.path(), &opts, 7).contains("conclusion-rejected"));
+    let incomplete = demo(tree.path(), &[], 3);
+    assert!(incomplete.contains("\"claim\": \"incomplete\""));
+    tree.write("缺陷 文件.ts", "let a = 0; \n");
+    tree.write(
+        "script.txt",
+        "request-quality-check\nconclude observed all clean\n",
+    );
+    let before = snapshot(tree.path());
+    let json = demo(tree.path(), &opts, 1);
+    assert_eq!(before, snapshot(tree.path()));
+    assert!(json.contains("\"summary\": \"outcome=issues-found complete=false findings=1 checked=1 skipped=1 errors=0\""));
+    assert!(json.contains("\"detail\": \"conclude observed: all clean\""));
+    assert!(json.contains("\"file\": \"缺陷 文件.ts\""));
+    assert!(json.contains("\"reason\": \"invalid-utf8\""));
+}
+
+#[test]
+fn agent_stops_before_or_after_audit_without_losing_evidence() {
+    let tree = TempTree::new("stops");
+    for (script, exit, reason, checked) in [
+        (
+            "request-quality-check path=../different",
+            7,
+            "action-rejected",
+            false,
+        ),
+        ("unknown-tool sample", 7, "action-rejected", false),
+        ("conclude clean", 7, "illegal-transition", false),
+        (
+            "request-quality-check\nrequest-quality-check",
+            7,
+            "illegal-transition",
+            true,
+        ),
+        (
+            "request-quality-check\nconclude invalid",
+            7,
+            "action-rejected",
+            true,
+        ),
+        ("request-quality-check\nerror oops", 5, "model-error", true),
+        ("note only", 5, "model-error", false),
+    ] {
+        let file = tree.write("input.txt", script);
+        let json = demo(
+            &fixture("issues"),
+            &["--script", file.to_str().unwrap()],
+            exit,
+        );
+        assert!(json.contains(&format!("\"end_reason\": \"{reason}\"")));
+        assert!(json.contains("\"conclusion\": null"));
+        assert_eq!(json.contains("\"audit\": null"), !checked);
+        assert_eq!(
+            json.matches("deterministic quality check executed:")
+                .count(),
+            usize::from(checked)
+        );
+    }
+    let budget = demo(&fixture("clean"), &["--max-steps=1"], 4);
+    assert!(budget.contains("step-budget-exhausted"));
+    assert!(budget.contains("\"audit\": null"));
+    let cancelled = demo(
+        &fixture("issues"),
+        &["--cancel-after=2", "--max-steps=2"],
+        6,
+    );
+    assert!(cancelled.contains("\"end_reason\": \"cancelled\""));
+    assert!(cancelled.contains("\n  \"complete\": false,"));
+    assert!(cancelled.contains("\"findings\": 3"));
+}
