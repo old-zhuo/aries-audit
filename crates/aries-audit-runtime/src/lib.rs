@@ -31,7 +31,7 @@ pub mod render;
 pub mod session;
 
 pub use decision::{
-    Claim, Decision, DecisionProvider, ModelError, ModelInfo, ModelRequest, Observation,
+    Claim, Decision, DecisionProvider, ModelError, ModelInfo, ModelRequest, Observation, TokenUsage,
 };
 pub use mock_model::{
     DEFAULT_SCRIPT_TEXT, ObservingMockModel, ScriptedMockModel, ScriptedStep, parse_script,

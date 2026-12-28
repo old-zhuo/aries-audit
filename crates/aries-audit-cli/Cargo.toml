@@ -14,3 +14,8 @@ path = "src/main.rs"
 [dependencies]
 aries-audit-core = { workspace = true }
 aries-audit-runtime = { workspace = true }
+aries-audit-model.workspace = true
+ctrlc = "3.4"
+
+[dev-dependencies]
+serde_json.workspace = true

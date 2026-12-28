@@ -32,6 +32,18 @@ fn optional_string(value: Option<&str>) -> String {
     }
 }
 
+fn command(outcome: &SessionOutcome) -> &'static str {
+    if outcome.model.simulated {
+        COMMAND_LABEL
+    } else {
+        "agent model"
+    }
+}
+
+fn tokens(value: Option<u64>, unknown: &str) -> String {
+    value.map_or_else(|| unknown.to_owned(), |n| n.to_string())
+}
+
 /// Render the session as a deterministic, pretty printed JSON document.
 pub fn render_session_json(outcome: &SessionOutcome) -> String {
     let mut out = String::new();
@@ -41,7 +53,7 @@ pub fn render_session_json(outcome: &SessionOutcome) -> String {
     let _ = writeln!(out, "    \"name\": {},", json_string(TOOL_NAME));
     let _ = writeln!(out, "    \"version\": {}", json_string(VERSION));
     out.push_str("  },\n");
-    let _ = writeln!(out, "  \"command\": {},", json_string(COMMAND_LABEL));
+    let _ = writeln!(out, "  \"command\": {},", json_string(command(outcome)));
 
     out.push_str("  \"simulation\": {\n");
     let _ = writeln!(out, "    \"simulated\": {},", outcome.model.simulated);
@@ -62,11 +74,21 @@ pub fn render_session_json(outcome: &SessionOutcome) -> String {
         json_string(if outcome.model.simulated {
             SIMULATION_NOTE
         } else {
-            "decisions come from a real model adapter (not part of stage 2)"
+            "HTTP adapter selected; this is not proof of live inference"
         })
     );
     out.push_str("  },\n");
 
+    if let Some((requests, usage)) = outcome.usage {
+        let _ = writeln!(out, "  \"requests\": {requests},");
+        let _ = writeln!(
+            out,
+            "  \"usage\": {{ \"input_tokens\": {}, \"output_tokens\": {}, \"total_tokens\": {} }},",
+            tokens(usage.input_tokens, "null"),
+            tokens(usage.output_tokens, "null"),
+            tokens(usage.total_tokens, "null")
+        );
+    }
     out.push_str("  \"target\": {\n");
     let _ = writeln!(out, "    \"root\": {},", json_string(&outcome.target_root));
     out.push_str("    \"relative_path_style\": \"forward-slash\"\n");
@@ -140,7 +162,7 @@ pub fn render_session_text(outcome: &SessionOutcome) -> String {
     let _ = writeln!(
         out,
         "aries-audit {VERSION} {} (session schema {SESSION_SCHEMA_VERSION})",
-        COMMAND_LABEL
+        command(outcome)
     );
     if outcome.model.simulated {
         let _ = writeln!(out, "SIMULATION: {SIMULATION_NOTE}");
@@ -150,6 +172,15 @@ pub fn render_session_text(outcome: &SessionOutcome) -> String {
         "model: {} (source={}, script entries={})",
         outcome.model.id, outcome.model.source, outcome.model.script_entries
     );
+    if let Some((requests, usage)) = outcome.usage {
+        let _ = writeln!(
+            out,
+            "requests={requests} tokens: input={} output={} total={}",
+            tokens(usage.input_tokens, "unknown"),
+            tokens(usage.output_tokens, "unknown"),
+            tokens(usage.total_tokens, "unknown")
+        );
+    }
     let _ = writeln!(out, "target: {}", outcome.target_root);
     let _ = writeln!(
         out,
@@ -235,6 +266,7 @@ mod tests {
             phase,
             steps: 3,
             max_steps: 8,
+            usage: None,
             model: ModelInfo {
                 id: "scripted-mock",
                 source: "built-in",

@@ -23,7 +23,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use aries_audit_core::{AuditReport, ScanOptions, Target, run_audit};
 
 use crate::decision::{
-    Claim, Decision, DecisionProvider, ModelInfo, ModelRequest, Observation, one_line,
+    Claim, Decision, DecisionProvider, ModelInfo, ModelRequest, Observation, TokenUsage, one_line,
 };
 use crate::phase::{Phase, Plan, plan_step};
 use crate::policy::validate_report_claim;
@@ -141,6 +141,8 @@ pub struct SessionOutcome {
     pub max_steps: u32,
     /// Description of the decision provider.
     pub model: ModelInfo,
+    /// Request attempts and reported token counts for a network provider.
+    pub usage: Option<(u32, TokenUsage)>,
     /// Authorized target root (forward slashes).
     pub target_root: String,
     /// Reproducible, ordered event sequence.
@@ -262,6 +264,8 @@ pub fn run_session(
         };
         let decision = match provider.decide(&request) {
             Ok(decision) => decision,
+            // Re-enter the boundary to record cancellation, not model failure.
+            Err(_) if config.cancel.is_cancelled() => continue,
             Err(error) => {
                 let from = phase;
                 phase = Phase::ModelFailed;
@@ -440,6 +444,7 @@ pub fn run_session(
         steps,
         max_steps,
         model,
+        usage: provider.usage(),
         target_root: target.display_root.clone(),
         events,
         conclusion,

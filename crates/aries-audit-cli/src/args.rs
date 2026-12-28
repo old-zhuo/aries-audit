@@ -29,14 +29,15 @@ pub struct ReviewArgs {
     pub max_file_size: u64,
 }
 
-/// Only these offline implementations can be selected by the CLI.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Network configuration is only available via the separate opt-in command.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Provider {
     Scripted,
     Observing,
+    Http(PathBuf),
 }
 
-/// Arguments of `aries-audit agent demo`.
+/// Arguments shared by the two agent commands.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AgentArgs {
     pub target: PathBuf,
@@ -73,7 +74,7 @@ pub fn help_text() -> String {
     format!(
         "\
 aries-audit {VERSION}
-Deterministic, offline, read-only code quality audit for local source trees.
+Deterministic read-only code quality audit. Offline unless agent model is explicitly enabled.
 
 USAGE:
     aries-audit --help
@@ -83,13 +84,20 @@ USAGE:
                                [--script <file>]
                                [--max-steps <n>] [--cancel-after <n>]
                                [--max-file-size <bytes>]
+    aries-audit agent model <path> --config <file> --allow-network [--format <text|json>]
+                               [--max-steps <1|2>] [--cancel-after <n>]
+                               [--max-file-size <bytes>]
 
 COMMANDS:
     review <path>          Audit a local directory in place (never writes to it).
     agent demo <path>      Run the controlled agent loop with the SIMULATED
                            offline mock provider, execute the real read-only
                            quality check at most once, consume the report and
-                           stop. No real language model is contacted in stage 2.
+                           stop. Does not contact a language model.
+    agent model <path>     Opt in to HTTP decisions (may incur costs). Requires
+                           --allow-network and a strict JSON --config file.
+                           No keys on the command line. At most two requests;
+                           Ctrl+C cancels. See README for endpoint policy.
 
 OPTIONS:
     -h, --help             Show this help and exit 0.
@@ -98,7 +106,7 @@ OPTIONS:
     --max-file-size <n>    Skip source files larger than <n> bytes.
                            Default: {DEFAULT_MAX_FILE_SIZE}.
 
-AGENT OPTIONS:
+AGENT DEMO OPTIONS:
     --provider <id>        scripted-mock (default) or observing-mock (2 steps).
     --script <file>        scripted-mock only: UTF-8, up to 65536 bytes.
                            Default: the built-in 3 decision script
@@ -128,7 +136,7 @@ AGENT EXIT CODES:
     2   usage error or invalid target path (no report written)
     3   concluded incomplete without findings
     4   agent loop stopped by the step budget
-    5   decision model failed (scripted simulated failure / script exhausted)
+    5   decision model failed (mock failure or HTTP adapter error)
     6   agent loop cancelled
     7   decision rejected: unauthorized action, path redirect, illegal state
         transition or a conclusion the executed check does not support
@@ -195,6 +203,12 @@ where
                     return Ok(Command::Help);
                 }
             }
+            if args.get(1).is_some_and(|arg| arg == "model") {
+                // No raw argument (including an accidental credential) in diagnostics.
+                return parse_model(&args[2..]).map(Command::Agent).ok_or_else(|| UsageError::new(
+                    "agent model requires a target, --config <file>, --allow-network and valid, non-duplicate options"
+                ));
+            }
             parse_agent(&args[1..]).map(Command::Agent)
         }
         other => Err(UsageError::new(format!("unknown command: {other}"))),
@@ -257,6 +271,68 @@ fn parse_review(args: &[String]) -> Result<ReviewArgs, UsageError> {
     })
 }
 
+fn parse_model(args: &[String]) -> Option<AgentArgs> {
+    use aries_audit_model::MAX_REQUESTS;
+    let mut target = None;
+    let mut config = None;
+    let mut allow = false;
+    let mut max_steps = None;
+    let mut cancel_after = None;
+    let mut max_file_size = None;
+    let mut format = None;
+    let mut args = args.iter();
+    while let Some(arg) = args.next() {
+        if arg == "--" {
+            set_target(&mut target, args.next()?).ok()?;
+            if args.next().is_some() {
+                return None;
+            }
+            break;
+        }
+        if !arg.starts_with('-') {
+            set_target(&mut target, arg).ok()?;
+            continue;
+        }
+        if arg == "--allow-network" && !allow {
+            allow = true;
+            continue;
+        }
+        let (key, value) = match arg.split_once('=') {
+            Some(pair) => pair,
+            None => (arg.as_str(), args.next()?.as_str()),
+        };
+        match key {
+            "--format" if format.is_none() => format = Some(parse_format(value).ok()?),
+            "--config"
+                if config.is_none() && !value.trim().is_empty() && !value.starts_with('-') =>
+            {
+                config = Some(PathBuf::from(value))
+            }
+            "--max-steps" if max_steps.is_none() => max_steps = Some(parse_max_steps(value).ok()?),
+            "--cancel-after" if cancel_after.is_none() => {
+                cancel_after = Some(parse_cancel_after(value).ok()?)
+            }
+            "--max-file-size" if max_file_size.is_none() => {
+                max_file_size = Some(parse_max_file_size(value).ok()?)
+            }
+            _ => return None,
+        }
+    }
+    let max_steps = max_steps.unwrap_or(MAX_REQUESTS);
+    if !allow || max_steps > MAX_REQUESTS || cancel_after.is_some_and(|n| n > MAX_REQUESTS) {
+        return None;
+    }
+    Some(AgentArgs {
+        target: target?,
+        provider: Provider::Http(config?),
+        script: None,
+        max_steps,
+        cancel_after,
+        format: format.unwrap_or(Format::Text),
+        max_file_size: max_file_size.unwrap_or(DEFAULT_MAX_FILE_SIZE),
+    })
+}
+
 fn parse_agent(args: &[String]) -> Result<AgentArgs, UsageError> {
     let mut subcommand: Option<String> = None;
     let mut target: Option<PathBuf> = None;
@@ -276,7 +352,7 @@ fn parse_agent(args: &[String]) -> Result<AgentArgs, UsageError> {
         if positional_only {
             if subcommand.is_none() {
                 return Err(UsageError::new(format!(
-                    "unknown agent subcommand: {arg} (only `demo` exists in stage 2)"
+                    "unknown agent subcommand: {arg} (expected `demo` or `model`)"
                 )));
             }
             set_target(&mut target, arg)?;
@@ -356,7 +432,7 @@ fn parse_agent(args: &[String]) -> Result<AgentArgs, UsageError> {
                 if subcommand.is_none() {
                     if other != "demo" {
                         return Err(UsageError::new(format!(
-                            "unknown agent subcommand: {other} (only `demo` exists in stage 2)"
+                            "unknown agent subcommand: {other} (expected `demo` or `model`)"
                         )));
                     }
                     subcommand = Some(other.to_string());

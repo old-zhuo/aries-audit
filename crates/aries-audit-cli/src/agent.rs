@@ -1,17 +1,16 @@
-//! `aries-audit agent demo <path>`: the CLI front end of the stage 2 agent
-//! runtime.
+//! CLI front end of the controlled agent runtime.
 //!
 //! Everything the runtime is allowed to do is decided inside
 //! `aries-audit-runtime`; this module only wires the command line to it:
 //!
 //! 1. validate the target directory with the stage 1 resolver (exit 2 on bad
 //!    input, no report written);
-//! 2. instantiate the selected offline mock;
+//! 2. instantiate a mock or the explicitly enabled HTTP adapter;
 //! 3. run one session against the *authorized* target;
 //! 4. render the session report and return its exit code.
 
 use std::fs;
-use std::io::Read as _;
+use std::io::{self, Read as _, Write as _};
 use std::path::Path;
 
 use aries_audit_core::{ScanOptions, resolve_target};
@@ -44,17 +43,46 @@ impl StepObserver for CliObserver {
     }
 }
 
-/// Run `aries-audit agent demo` and return the process exit code.
+/// Run an agent session and return the process exit code.
 pub(crate) fn run_agent(args: &AgentArgs) -> Result<u8, CliError> {
-    let target = resolve_target(&args.target)
-        .map_err(|error| CliError::new(format!("{error} ({})", error.kind())))?;
-
-    let mut model: Box<dyn DecisionProvider> = match args.provider {
+    let target = resolve_target(&args.target).map_err(|error| match args.provider {
+        Provider::Http(_) => CliError::new("invalid model audit target directory"),
+        _ => CliError::new(format!("{error} ({})", error.kind())),
+    })?;
+    let token = CancelToken::new();
+    let mut model: Box<dyn DecisionProvider> = match &args.provider {
         Provider::Scripted => Box::new(match &args.script {
             Some(path) => ScriptedMockModel::from_script_text("file", &read_script(path)?),
             None => ScriptedMockModel::default_model(),
         }),
         Provider::Observing => Box::new(ObservingMockModel),
+        Provider::Http(path) => {
+            let config = aries_audit_model::Config::load(path).map_err(CliError::new)?;
+            let stop = token.clone();
+            ctrlc::set_handler(move || stop.cancel())
+                .map_err(|_| CliError::new("cannot install cancellation handler"))?;
+            // Bound stderr even if a server sends one-byte deltas. Show the
+            // first two increments promptly, then only one per 128-byte bucket.
+            let mut last_step = 0;
+            let mut deltas = 0;
+            let mut bucket = 0;
+            let progress = move |step, bytes| {
+                if step != last_step {
+                    deltas = 0;
+                    last_step = step;
+                }
+                deltas += 1;
+                if deltas > 2 && bytes / 128 == bucket {
+                    return;
+                }
+                bucket = bytes / 128;
+                let _ = writeln!(io::stderr().lock(), "model step={step} bytes={bytes}");
+            };
+            Box::new(
+                aries_audit_model::ModelProvider::new(config, token.clone(), progress)
+                    .map_err(CliError::new)?,
+            )
+        }
     };
 
     let config = SessionConfig {
@@ -62,7 +90,7 @@ pub(crate) fn run_agent(args: &AgentArgs) -> Result<u8, CliError> {
         scan: ScanOptions {
             max_file_size: args.max_file_size,
         },
-        cancel: CancelToken::new(),
+        cancel: token,
     };
     let mut observer = CliObserver {
         token: config.cancel.clone(),

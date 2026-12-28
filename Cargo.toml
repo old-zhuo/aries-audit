@@ -3,6 +3,7 @@ members = [
     "crates/aries-audit-core",
     "crates/aries-audit-runtime",
     "crates/aries-audit-cli",
+    "crates/aries-audit-model",
 ]
 resolver = "3"
 
@@ -16,3 +17,5 @@ publish = false
 [workspace.dependencies]
 aries-audit-core = { path = "crates/aries-audit-core" }
 aries-audit-runtime = { path = "crates/aries-audit-runtime" }
+aries-audit-model = { path = "crates/aries-audit-model" }
+serde_json = "1.0"

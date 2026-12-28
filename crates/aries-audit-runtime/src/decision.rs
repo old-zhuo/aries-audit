@@ -154,6 +154,8 @@ pub enum ModelError {
     ScriptExhausted,
     /// The provider failed on purpose (simulated exception).
     Simulated { detail: String },
+    /// Only a fixed local classification, never a transport error or response.
+    Provider { code: &'static str },
 }
 
 impl ModelError {
@@ -162,6 +164,7 @@ impl ModelError {
         match self {
             Self::ScriptExhausted => "script-exhausted",
             Self::Simulated { .. } => "simulated-failure",
+            Self::Provider { code } => code,
         }
     }
 
@@ -171,6 +174,7 @@ impl ModelError {
             Self::ScriptExhausted => {
                 "the mock script has no decision left for this step".to_string()
             }
+            Self::Provider { .. } => "model request failed".to_string(),
             Self::Simulated { detail } => {
                 if detail.is_empty() {
                     "simulated provider failure".to_string()
@@ -195,13 +199,22 @@ pub struct ModelInfo {
     pub script_entries: usize,
 }
 
-/// A replaceable source of decisions.
-///
-/// The CLI selects a local mock. The session itself depends only on this
-/// interface, not the provider ID or the mechanism used to decide.
+/// Provider-reported token counts. Missing values are not zeros.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct TokenUsage {
+    pub input_tokens: Option<u64>,
+    pub output_tokens: Option<u64>,
+    pub total_tokens: Option<u64>,
+}
+
+/// A replaceable source of decisions. The session knows no transport details.
 pub trait DecisionProvider {
     /// How this provider should be described in the session report.
     fn info(&self) -> ModelInfo;
+    /// Attempted requests and aggregate usage, if applicable.
+    fn usage(&self) -> Option<(u32, TokenUsage)> {
+        None
+    }
     /// Produce the next decision for `request`.
     fn decide(&mut self, request: &ModelRequest<'_>) -> Result<Decision, ModelError>;
 }
