@@ -1,0 +1,30 @@
+/target/
+**/*.rs.bk
+
+# Keep the deliberately broken ignored-directory fixtures in version control.
+node_modules/
+!/fixtures/ignored-dirs/node_modules/
+!/fixtures/ignored-dirs/target/
+
+# Local configuration, credentials and environment caches.
+.env
+.env.*
+!.env.example
+*.local.toml
+/.cargo/config
+/.cargo/config.toml
+/.cargo/credentials*
+/.cargo/registry/
+/.cargo/git/
+/.cargo/bin/
+/.rustup/
+/.cache/
+/.venv/
+/.vscode/
+/.idea/
+*.pem
+*.key
+*.p12
+*.pfx
+id_rsa
+id_ed25519

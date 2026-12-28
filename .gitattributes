@@ -1,0 +1,2 @@
+# Preserve exact fixture bytes, including line endings and intentional defects.
+/fixtures/** -text

@@ -1,0 +1,11 @@
+[package]
+name = "aries-audit-runtime"
+description = "Controlled, testable agent loop runtime for Aries Audit (stage 2: scripted mock model only)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+aries-audit-core = { workspace = true }
